@@ -19,7 +19,7 @@ import time
 from urllib.parse import urlencode
 
 
-root = Path(__file__).resolve().parents[1]
+root = Path(__file__).resolve().parents[2]
 socket = str(Path(tempfile.gettempdir()) / "opencode" / f"oc-notify-check-{os.getpid()}.sock")
 state = Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))) / "tmux-opencode-notify" / hashlib.sha256(socket.encode()).hexdigest()[:16]
 fixture = attach_pid = master = watcher = shell_job = None
@@ -58,13 +58,33 @@ try:
     title = "OC-NOTIFY-INTEGRATION-" + str(os.getpid())
     fixture = api("post", "/api/session", {"title": title, "location": {"directory": str(root)}})["data"]["id"]
     tmux("-f", "/dev/null", "new-session", "-d", "-s", "home", "-x", "140", "-y", "40")
-    command = "env OPENCODE_CLI_CONFIG_CONTENT=" + shlex.quote(json.dumps({"plugins": [str(root / 'plugin')]})) + " opencode2 --session " + shlex.quote(fixture)
+    command = "env OPENCODE_CLI_CONFIG_CONTENT=" + shlex.quote(json.dumps({"plugins": [str(root / 'plugin/opencode')]})) + " opencode2 --session " + shlex.quote(fixture)
     tmux("new-session", "-d", "-s", "agent", "-x", "140", "-y", "40", command)
     bridge_file = wait_for("plugin registration", lambda: next((state / "bridges").glob("*.json"), None))
     bridge = json.loads(bridge_file.read_text())
     assert fixture in bridge["sessions"]
+
+    def cwd(pane):
+        return subprocess.check_output([str(root / "bin/oc-tmux"), "cwd", pane],
+                                       env=dict(os.environ, OC_TMUX_SOCKET=socket), text=True).rstrip("\n")
+
+    assert cwd(bridge["pane"]) == str(root)
+    home = tmux("display-message", "-p", "-t", "home:0", "#{pane_id}")
+    assert cwd(home) == tmux("display-message", "-p", "-t", home, "#{pane_current_path}")
+    original = tmux("display-message", "-p", "-t", bridge["pane"], "#{pane_current_path}")
+    with tempfile.TemporaryDirectory(prefix="cwd's space-", dir=Path(tempfile.gettempdir()) / "opencode") as moved:
+        try:
+            api("post", "/api/session/" + fixture + "/move", {"directory": moved})
+            wait_for("session directory move", lambda: api("get", "/api/session/" + fixture)["data"]["location"]["directory"] == moved)
+            assert cwd(bridge["pane"]) == moved
+            assert tmux("display-message", "-p", "-t", bridge["pane"], "#{pane_current_path}") == original
+        finally:
+            api("post", "/api/session/" + fixture + "/move", {"directory": str(root)})
+            wait_for("session directory restored", lambda: api("get", "/api/session/" + fixture)["data"]["location"]["directory"] == str(root))
+    print("PASS: cwd follows the visible session's move before any inbox snapshot, while ordinary panes retain their cwd.")
+
     form = api("post", "/api/session/" + fixture + "/form", {"title": "Integration test question", "fields": [{"key": "answer", "type": "string", "required": True}]})["data"]["id"]
-    subprocess.run([str(root / "bin/oc-tmux"), "configure"], env=dict(os.environ, TMUX=socket + ",1,0", OC_TMUX_SOCKET=socket), check=True)
+    tmux("run-shell", shlex.quote(str(root / "agent-inbox.tmux")))
     wait_for("snapshot", lambda: (state / "snapshot.json").exists())
     watcher = json.loads((state / "watcher.lock/owner.json").read_text())["pid"]
 
@@ -74,6 +94,10 @@ try:
 
     row = wait_for("pending form", pending)
     assert row["pane"] == bridge["pane"]
+    assert not row.get("lastMessage"), "moves and form creation must not count as messages"
+    listing = subprocess.check_output([str(root / "bin/oc-tmux"), "list"], env=dict(os.environ, OC_TMUX_SOCKET=socket), text=True)
+    fields = next(line.split("\t") for line in listing.splitlines() if line.startswith(fixture + "\t"))
+    assert fields[4].strip() == "agent" and fields[2].strip() == "—", fields
     attach_pid, master = pty.fork()
     if attach_pid == 0:
         os.environ.pop("TMUX", None)
@@ -101,7 +125,7 @@ try:
     keys([title.encode()])
     tmux("rename-window", "-t", "agent:0", "notify-agent-window")
     wait_for("window name refreshes in open picker", lambda: b"notify-agent-window" in terminal)
-    assert b"OPENCODE SESSION" in terminal
+    assert b"TMUX " in terminal and b"WINDOW " in terminal and b"AGE " in terminal and b"AGENT" in terminal
     keys([b"\r"])
     wait_for("popup jump to agent session", lambda: tmux("display-message", "-p", "-c", client, "#{session_name}") == "agent")
     assert tmux("display-message", "-p", "-c", client, "#{pane_id}") == bridge["pane"]

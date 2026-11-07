@@ -1,4 +1,4 @@
-package inbox
+package opencode
 
 import (
 	"context"
@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"tmux-agent-inbox/internal/shared"
 )
 
 func TestServiceDiscovery(t *testing.T) {
@@ -25,25 +27,25 @@ func TestServiceDiscovery(t *testing.T) {
 	defer server.Close()
 	registered := registration{URL: server.URL, PID: 42, Version: "2.0.11", Password: &password}
 	path := filepath.Join(base, "opencode", "service.json")
-	if err := writeJSON(path, registered); err != nil {
+	if err := shared.WriteJSON(path, registered); err != nil {
 		t.Fatal(err)
 	}
-	service, info, err := discover(context.Background(), base, newHTTPClient())
+	service, info, err := discover(context.Background(), base, NewHTTPClient())
 	if err != nil || service == nil || info.PID != 42 {
 		t.Fatalf("authenticated discovery failed: %+v, %v", info, err)
 	}
 	registered.PID = 43
-	if err := writeJSON(path, registered); err != nil {
+	if err := shared.WriteJSON(path, registered); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := discover(context.Background(), base, newHTTPClient()); err == nil {
+	if _, _, err := discover(context.Background(), base, NewHTTPClient()); err == nil {
 		t.Fatal("a stale registration must not accept an unrelated server on the same port")
 	}
 	registered.PID, registered.Password = 42, nil
-	if err := writeJSON(path, registered); err != nil {
+	if err := shared.WriteJSON(path, registered); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := discover(context.Background(), base, newHTTPClient()); err == nil {
+	if _, _, err := discover(context.Background(), base, NewHTTPClient()); err == nil {
 		t.Fatal("authentication failure must not look like an empty server")
 	}
 }
@@ -82,11 +84,29 @@ func TestSnapshotRecovery(t *testing.T) {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		default:
+			if strings.HasSuffix(r.URL.Path, "/message") {
+				query := r.URL.Query()
+				if query.Get("limit") != "1" || query.Get("order") != "desc" || (query.Get("type") != "user" && query.Get("type") != "assistant") {
+					t.Errorf("last message must filter before pagination: %s", r.URL)
+				}
+				messages := []any{}
+				if r.URL.Path != "/api/session/ses_root/message" {
+					created, completed := 10, 0
+					if query.Get("type") == "assistant" {
+						created, completed = 20, 30
+					} else if r.URL.Path == "/api/session/ses_child/message" {
+						created = 40
+					}
+					messages = append(messages, map[string]any{"time": map[string]int{"created": created, "completed": completed}})
+				}
+				result = envelope[[]any]{Data: messages}
+				break
+			}
 			id := strings.TrimPrefix(r.URL.Path, "/api/session/")
 			if id == "" || id == "ses_exited" {
 				t.Errorf("unowned/exited commands must not cause session lookups: %q", id)
 			}
-			item := testSession(id, 1)
+			item := testSession(id, 1000)
 			if id == "ses_child" {
 				item.ParentID = "ses_root"
 			}
@@ -95,9 +115,9 @@ func TestSnapshotRecovery(t *testing.T) {
 		json.NewEncoder(w).Encode(result)
 	}))
 	defer server.Close()
-	service := &api{registration: registration{URL: server.URL}, client: newHTTPClient()}
+	service := &api{registration: registration{URL: server.URL}, client: NewHTTPClient()}
 	bridges := []bridge{{Token: "bridge", Pane: "%1", Sessions: []string{"ses_root"}}}
-	rows, err := service.snapshot(context.Background(), bridges, []row{{ID: "ses_deleted"}})
+	rows, err := service.snapshot(context.Background(), bridges, []shared.Row{{ID: "ses_deleted"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -106,6 +126,12 @@ func TestSnapshotRecovery(t *testing.T) {
 	}
 	if rows[2].ID != "ses_shell" || rows[2].Status != "SHELL" || rows[2].ShellCount != 1 || rows[2].ShellStart != 123 {
 		t.Fatalf("background commands must recover sessions absent from the active list and pane registrations: %+v", rows)
+	}
+	for _, item := range rows {
+		want := map[string]int64{"ses_child": 40, "ses_running": 30, "ses_shell": 30, "ses_root": 0}[item.ID]
+		if item.LastMessage != want {
+			t.Fatalf("%s last message: got %d, want %d; session metadata must not count", item.ID, item.LastMessage, want)
+		}
 	}
 	server.Close()
 	if _, err := service.snapshot(context.Background(), bridges, rows); err == nil {
@@ -122,7 +148,7 @@ func TestServiceDoesNotFollowRedirects(t *testing.T) {
 	}))
 	defer server.Close()
 	password := "secret"
-	service := &api{registration: registration{URL: server.URL, Password: &password}, client: newHTTPClient()}
+	service := &api{registration: registration{URL: server.URL, Password: &password}, client: NewHTTPClient()}
 	var info serverInfo
 	if err := service.get(context.Background(), "/api/info", &info); err == nil || forwarded {
 		t.Fatal("service discovery must not forward credentials to redirects")

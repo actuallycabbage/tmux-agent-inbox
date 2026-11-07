@@ -3,8 +3,6 @@ package inbox
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -15,6 +13,10 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"tmux-agent-inbox/internal/claude"
+	"tmux-agent-inbox/internal/opencode"
+	"tmux-agent-inbox/internal/shared"
 )
 
 type application struct {
@@ -30,7 +32,7 @@ func (app *application) tmux(args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "tmux", append([]string{"-S", app.socket}, args...)...)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
-		return "", fmt.Errorf("tmux: %s: %w", clean(strings.TrimSpace(string(output))), err)
+		return "", fmt.Errorf("tmux: %s: %w", shared.Clean(strings.TrimSpace(string(output))), err)
 	}
 	return strings.TrimRight(string(output), "\r\n"), nil
 }
@@ -41,12 +43,12 @@ func (app *application) load() (snapshot, error) {
 		return state, err
 	}
 	for attempt := 0; attempt < 30; attempt++ {
-		err := readJSON(filepath.Join(app.directory, "snapshot.json"), &state)
+		err := shared.ReadJSON(filepath.Join(app.directory, "snapshot.json"), &state)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return state, err
 		}
 		if err == nil && time.Now().UnixMilli()-state.Updated < (4*pollInterval).Milliseconds() {
-			if state.Error != "" {
+			if state.Error != "" && len(state.Rows) == 0 {
 				return state, errors.New(state.Error)
 			}
 			return state, nil
@@ -56,21 +58,29 @@ func (app *application) load() (snapshot, error) {
 	return state, errors.New("session status is not available yet; try again shortly")
 }
 
-func lines(rows []row) string {
+const rowFormat = "%-10s\t %-4s\t %-8s\t %-14s\t %-22s\t %s"
+
+func lines(rows []shared.Row) string {
 	var output strings.Builder
 	for _, item := range rows {
 		title, target, window := item.Title, item.Target, item.Window
+		agent := "OpenCode"
+		if item.Agent == "claude" {
+			agent = "Claude"
+		}
 		if item.ParentID != "" {
 			title = "↳ " + title
 		}
 		if target == "" {
 			target = "new window"
+		} else {
+			target, _, _ = strings.Cut(target, ":")
 		}
 		if window == "" {
 			window = "—"
 		}
 		activity := ""
-		if waiting(item) {
+		if shared.Waiting(item) {
 			minutes := (time.Now().UnixMilli() - item.Since) / 60_000
 			activity = "waiting now"
 			if minutes > 0 {
@@ -88,77 +98,48 @@ func lines(rows []row) string {
 			elapsed := max(time.Duration(0), time.Since(time.UnixMilli(item.ShellStart)).Truncate(time.Second))
 			activity += fmt.Sprintf("%d %s · %s", item.ShellCount, label, elapsed)
 		}
-		fmt.Fprintf(&output, "%s\t%-10s\t%-20s\t%-22s\t%s\t%s\n", item.ID, item.Status, clean(target), clean(window), clean(title), activity)
+		if activity != "" {
+			title += " · " + activity
+		}
+		fmt.Fprintf(&output, "%s\t"+rowFormat+"\n", item.ID, item.Status, messageAge(item.LastMessage, time.Now()), agent, shared.Clean(target), shared.Clean(window), shared.Clean(title))
 	}
 	return output.String()
 }
 
-func (app *application) jump(item row, server, client string) error {
+func messageAge(timestamp int64, now time.Time) string {
+	if timestamp <= 0 {
+		return "—"
+	}
+	age := now.Sub(time.UnixMilli(timestamp))
+	switch {
+	case age < time.Minute:
+		return "now"
+	case age < time.Hour:
+		return fmt.Sprintf("%dm", int64(age/time.Minute))
+	case age < 24*time.Hour:
+		return fmt.Sprintf("%dh", int64(age/time.Hour))
+	default:
+		return fmt.Sprintf("%dd", int64(age/(24*time.Hour)))
+	}
+}
+
+func (app *application) jump(item shared.Row, server, client string) error {
 	if client == "" {
 		return errors.New("a target tmux client is required")
 	}
-	if item.Bridge != "" {
-		if strings.ContainsAny(item.Bridge, `/\`) || item.Bridge == "." || item.Bridge == ".." {
-			return errors.New("invalid pane registration")
-		}
-		var owner bridge
-		if err := readJSON(filepath.Join(app.directory, "bridges", item.Bridge+".json"), &owner); err != nil {
-			return err
-		}
-		if owner.Token != item.Bridge || !alive(owner.PID) || time.Now().UnixMilli()-owner.Updated >= bridgeTTL.Milliseconds() || owner.Server != server {
-			return errors.New("the selected pane is unavailable; refresh the inbox and try again")
-		}
-		var random [16]byte
-		if _, err := rand.Read(random[:]); err != nil {
-			return err
-		}
-		id := hex.EncodeToString(random[:])
-		request := filepath.Join(app.directory, "focus-"+owner.Token+".json")
-		acknowledgement := filepath.Join(app.directory, "ack-"+owner.Token+".json")
-		if err := writeJSON(request, map[string]any{"id": id, "server": server, "sessionID": item.ID, "created": time.Now().UnixMilli()}); err != nil {
-			return err
-		}
-		defer os.Remove(request)
-		defer os.Remove(acknowledgement)
-		// A pane can contain several OpenCode tabs. Wait for the embedded
-		// plugin to navigate before moving the invoking tmux client there.
-		for attempt := 0; attempt < 30; attempt++ {
-			var ack struct {
-				ID    string `json:"id"`
-				Error string `json:"error"`
-			}
-			if err := readJSON(acknowledgement, &ack); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return err
-			}
-			if ack.ID == id {
-				if ack.Error != "" {
-					return errors.New(ack.Error)
-				}
-				_, err := app.tmux("switch-client", "-c", client, "-t", owner.Pane)
-				return err
-			}
-			time.Sleep(100 * time.Millisecond)
-		}
-		return errors.New("OpenCode did not respond to the selection; reopen the inbox and try again")
+	if item.Status == "OFFLINE" {
+		return errors.New("this session's status is offline; refresh the inbox and try again")
 	}
-	// Sessions outlive their CLIs. Resume the exact ID rather than guessing
-	// from a directory which several agents may share.
-	session, err := app.tmux("display-message", "-p", "-c", client, "#{session_id}")
-	if err != nil {
-		return err
+	if item.Agent == "claude" {
+		return claude.Jump(app.directory, app.tmux, item, client)
 	}
-	pane, err := app.tmux("new-window", "-d", "-P", "-F", "#{pane_id}", "-t", session+":", "-n", "OpenCode", "-c", item.Directory, "opencode2 --session "+shellQuote(item.ID))
-	if err != nil {
-		return err
-	}
-	_, err = app.tmux("switch-client", "-c", client, "-t", pane)
-	return err
+	return opencode.Jump(app.directory, app.tmux, item, server, client)
 }
 
 func (app *application) configure() error {
 	// Status jobs may inherit another server's TMUX from the environment
 	// which launched tmux. Pin every invocation to this server explicitly.
-	run := "env OC_TMUX_SOCKET=" + shellQuote(app.socket) + " " + shellQuote(app.executable)
+	run := "env OC_TMUX_SOCKET=" + shared.ShellQuote(app.socket) + " " + shared.ShellQuote(app.executable)
 	bindings := [][]string{
 		{"bind-key", "-T", "prefix", "o", "switch-client", "-T", "opencode"},
 		// display-popup does not expand formats in its command; run-shell
@@ -222,12 +203,14 @@ func (app *application) configure() error {
 }
 
 func (app *application) pick(state snapshot, client string) error {
-	reload := shellQuote(app.executable) + " list"
-	columns := fmt.Sprintf("%-10s\t%-20s\t%-22s\t%s\t%s", "STATE", "TMUX PANE", "TMUX WINDOW", "OPENCODE SESSION", "ACTIVITY")
+	reload := shared.ShellQuote(app.executable) + " list"
+	columns := fmt.Sprintf(rowFormat, "STATE", "AGE", "AGENT", "TMUX", "WINDOW", "SESSION")
 	// reload-sync keeps the old list usable during the delay. fzf owns the
 	// reload child and cancels it when the popup closes; no timer daemon.
-	cmd := exec.Command("fzf", "--layout=reverse", "--no-sort", "--track", "--wrap", "--delimiter=\t", "--with-nth=2..", "--nth=2..",
-		"--prompt=Search sessions > ", "--header=Enter: open session · Ctrl-R: refresh · Esc: close\n"+columns,
+	// Fields are already padded. Eight-column tab stops would add another gap
+	// after each field, taking width away from conversation titles.
+	cmd := exec.Command("fzf", "--layout=reverse", "--info=inline-right", "--no-sort", "--track", "--wrap", "--tabstop=1", "--delimiter=\t", "--with-nth=2..", "--nth=2..",
+		"--prompt=Search sessions > ", "--header=Enter open · Ctrl-R refresh · Esc close\n"+columns,
 		"--bind", "load:reload-sync(sleep 2; "+reload+"),ctrl-r:reload-sync("+reload+")")
 	cmd.Env = append(os.Environ(), "FZF_DEFAULT_OPTS=", "FZF_DEFAULT_OPTS_FILE=", "OC_TMUX_SOCKET="+app.socket)
 	cmd.Stdin = strings.NewReader(lines(state.Rows))
@@ -258,6 +241,36 @@ func (app *application) run(command, client string) error {
 	switch command {
 	case "configure":
 		return app.configure()
+	case "configure-claude":
+		return claude.Configure(app.executable, client)
+	case "claude-hook":
+		return claude.Hook(app.directory, os.Stdin, os.Getenv("TMUX_PANE"), os.Getppid())
+	case "cwd":
+		pane := client
+		if pane == "" {
+			pane = os.Getenv("TMUX_PANE")
+		}
+		if pane == "" {
+			return errors.New("a target tmux pane is required")
+		}
+		// Resolve the target first so an absent pane cannot select another CLI's
+		// registration, even when this command runs outside the invoking pane.
+		location, err := app.tmux("display-message", "-p", "-t", pane, "#{pane_id}\n#{pane_current_path}")
+		if err != nil {
+			return err
+		}
+		pane, fallback, _ := strings.Cut(location, "\n")
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		directory, err := opencode.WorkingDirectory(ctx, app.base, app.directory, pane)
+		if err != nil {
+			return err
+		}
+		if directory == "" {
+			directory = fallback
+		}
+		fmt.Println(directory)
+		return nil
 	case "watch":
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
@@ -267,24 +280,28 @@ func (app *application) run(command, client string) error {
 			return err
 		}
 		var state snapshot
-		if err := readJSON(filepath.Join(app.directory, "snapshot.json"), &state); err != nil {
+		if err := shared.ReadJSON(filepath.Join(app.directory, "snapshot.json"), &state); err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				fmt.Println("#[fg=cyan] starting#[default]")
 				return nil
 			}
 			return err
 		}
-		if state.Error != "" || time.Now().UnixMilli()-state.Updated > (4*pollInterval).Milliseconds() {
+		if time.Now().UnixMilli()-state.Updated > (4 * pollInterval).Milliseconds() {
 			fmt.Println("#[fg=red] offline#[default]")
 		} else {
-			fmt.Println(summary(state.Rows))
+			text := shared.Summary(state.Rows)
+			if state.Error != "" {
+				text = strings.TrimSpace(text + "  #[fg=red] offline#[default]")
+			}
+			fmt.Println(text)
 		}
 		return nil
 	case "popup":
 		if client == "" {
 			return errors.New("a target tmux client is required")
 		}
-		run := "env OC_TMUX_SOCKET=" + shellQuote(app.socket) + " " + shellQuote(app.executable) + " pick " + shellQuote(client)
+		run := "env OC_TMUX_SOCKET=" + shared.ShellQuote(app.socket) + " " + shared.ShellQuote(app.executable) + " pick " + shared.ShellQuote(client)
 		cmd := exec.Command("tmux", "-S", app.socket, "display-popup", "-c", client, "-E", "-w", "90%", "-h", "70%", "-T", " Agent Inbox ", run)
 		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 		return cmd.Run()
@@ -303,19 +320,22 @@ func (app *application) run(command, client string) error {
 		if command == "pick" {
 			return app.pick(state, client)
 		}
-		var rows []row
+		var rows []shared.Row
 		for _, item := range state.Rows {
-			if waiting(item) {
+			if shared.Waiting(item) {
 				rows = append(rows, item)
 			}
 		}
 		if len(rows) == 0 {
+			if state.Error != "" {
+				return errors.New(state.Error)
+			}
 			_, err := app.tmux("display-message", "-c", client, "-l", "Agent Inbox: no sessions are waiting for input")
 			return err
 		}
 		positions := make(map[string]string)
 		path := filepath.Join(app.directory, "position.json")
-		if err := readJSON(path, &positions); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := shared.ReadJSON(path, &positions); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 		next := 0
@@ -329,7 +349,7 @@ func (app *application) run(command, client string) error {
 			return err
 		}
 		positions[client] = rows[next].ID
-		return writeJSON(path, positions)
+		return shared.WriteJSON(path, positions)
 	default:
 		return fmt.Errorf("unknown command: %s", command)
 	}
@@ -345,18 +365,22 @@ func Run(args []string) int {
 		client = args[1]
 	}
 	if command == "help" || command == "--help" || command == "-h" {
-		fmt.Print(`Agent Inbox — find and open OpenCode sessions across tmux panes.
+		fmt.Print(`Agent Inbox — find and open OpenCode and Claude Code sessions across tmux panes.
 
 Usage: oc-tmux <command> [client]
 
 Commands:
   configure       Set up the status indicator and keyboard shortcuts
+  configure-claude [settings-file]
+                  Install Claude Code hooks, preserving existing settings
   status          Print the status-bar summary
   list            Print sessions grouped by state, newest first
   popup <client>  Open the inbox for a tmux client
   next <client>   Go to the next session waiting for input
   pick <client>   Run the session picker in the current terminal
   watch           Monitor session state until stopped
+  claude-hook     Receive a Claude Code hook on stdin
+  cwd [pane]      Print the visible OpenCode session's directory, or pane cwd
 
 Run commands inside tmux. The watcher normally starts automatically.
 See README.md for installation and keyboard shortcuts.
@@ -367,12 +391,20 @@ See README.md for installation and keyboard shortcuts.
 	if app.socket == "" {
 		app.socket = tmuxSuffix.ReplaceAllString(os.Getenv("TMUX"), "")
 	}
+	if command == "claude-hook" {
+		// Hook identity comes from the CLI's pane, never a socket override
+		// inherited from a status job. Non-tmux Claude sessions are a no-op.
+		app.socket = tmuxSuffix.ReplaceAllString(os.Getenv("TMUX"), "")
+		if app.socket == "" || os.Getenv("TMUX_PANE") == "" {
+			return 0
+		}
+	}
 	var err error
 	app.base, err = stateBase()
 	if err == nil {
 		app.executable, err = os.Executable()
 	}
-	if err == nil && app.socket == "" {
+	if err == nil && app.socket == "" && command != "configure-claude" {
 		err = errors.New("run this command inside tmux")
 	}
 	if err == nil {
@@ -384,9 +416,14 @@ See README.md for installation and keyboard shortcuts.
 			fmt.Println("#[fg=red] offline#[default]")
 			return 0
 		}
-		message := clean(err.Error())
+		message := shared.Clean(err.Error())
 		fmt.Fprintln(os.Stderr, message)
-		if client != "" && app.socket != "" {
+		// Observational hooks must never block Claude or return a permission
+		// decision, even when the inbox's state directory is unavailable.
+		if command == "claude-hook" {
+			return 0
+		}
+		if client != "" && app.socket != "" && command != "configure-claude" && command != "cwd" {
 			_, _ = app.tmux("display-message", "-c", client, "-d", "5000", "-l", "Agent Inbox: "+message)
 		}
 		return 1

@@ -10,9 +10,12 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"tmux-agent-inbox/internal/opencode"
+	"tmux-agent-inbox/internal/shared"
 )
 
-func (app *application) bridges(server string) ([]bridge, error) {
+func (app *application) panes() (map[string][]string, error) {
 	output, err := app.tmux("list-panes", "-a", "-F", "#{pane_id}\t#{session_name}:#{window_index}.#{pane_index}\t#{window_name}")
 	if err != nil {
 		return nil, err
@@ -21,43 +24,18 @@ func (app *application) bridges(server string) ([]bridge, error) {
 	for _, line := range strings.Split(output, "\n") {
 		parts := strings.SplitN(line, "\t", 3)
 		if len(parts) == 3 {
-			panes[parts[0]] = parts[1:]
+			panes[parts[0]] = []string{shared.Clean(parts[1]), shared.Clean(parts[2])}
 		}
 	}
-	files, err := os.ReadDir(filepath.Join(app.directory, "bridges"))
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	var bridges []bridge
-	for _, file := range files {
-		if !strings.HasSuffix(file.Name(), ".json") {
-			continue
-		}
-		var entry bridge
-		if err := readJSON(filepath.Join(app.directory, "bridges", file.Name()), &entry); err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				continue // The CLI may have exited since ReadDir.
-			}
-			return nil, err
-		}
-		pane, exists := panes[entry.Pane]
-		if entry.Server == server && exists && alive(entry.PID) && time.Now().UnixMilli()-entry.Updated < bridgeTTL.Milliseconds() {
-			entry.Target, entry.Window = clean(pane[0]), clean(pane[1])
-			bridges = append(bridges, entry)
-		}
-	}
-	return bridges, nil
+	return panes, nil
 }
 
 func (app *application) start() error {
 	var owner watcherOwner
-	if err := readJSON(filepath.Join(app.directory, "watcher.lock", "owner.json"), &owner); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := shared.ReadJSON(filepath.Join(app.directory, "watcher.lock", "owner.json"), &owner); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if alive(owner.PID) {
+	if shared.Alive(owner.PID) {
 		return nil
 	}
 	if err := os.MkdirAll(app.directory, 0700); err != nil {
@@ -107,26 +85,26 @@ func (app *application) watch(ctx context.Context) error {
 	defer lock.Close()
 	ownerPath := filepath.Join(app.directory, "watcher.lock", "owner.json")
 	var owner watcherOwner
-	if err := readJSON(ownerPath, &owner); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := shared.ReadJSON(ownerPath, &owner); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	// Honour the previous Node watcher's lease during an in-place migration.
 	// It must exit before Go starts publishing to the same snapshot file.
-	if owner.PID != os.Getpid() && alive(owner.PID) {
+	if owner.PID != os.Getpid() && shared.Alive(owner.PID) {
 		return nil
 	}
-	if err := writeJSON(ownerPath, watcherOwner{PID: os.Getpid()}); err != nil {
+	if err := shared.WriteJSON(ownerPath, watcherOwner{PID: os.Getpid()}); err != nil {
 		return err
 	}
 	defer os.RemoveAll(filepath.Dir(ownerPath))
 	var state snapshot
-	if err := readJSON(filepath.Join(app.directory, "snapshot.json"), &state); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := shared.ReadJSON(filepath.Join(app.directory, "snapshot.json"), &state); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	if state.Rows == nil {
-		state.Rows = []row{}
+		state.Rows = []shared.Row{}
 	}
-	client := newHTTPClient()
+	client := opencode.NewHTTPClient()
 	defer client.CloseIdleConnections()
 	for ctx.Err() == nil {
 		// Detached sessions keep their watcher, but a dead tmux server must
@@ -135,33 +113,27 @@ func (app *application) watch(ctx context.Context) error {
 			return nil
 		}
 		poll, cancel := context.WithTimeout(ctx, 15*time.Second)
-		service, info, err := discover(poll, app.base, client)
-		var rows []row
-		server := serverKey(info)
-		if err == nil {
-			var bridges []bridge
-			bridges, err = app.bridges(server)
-			if err == nil {
-				rows, err = service.snapshot(poll, bridges, state.Rows)
-			}
-		}
+		next, err := app.collect(poll, client, state)
 		cancel()
 		if ctx.Err() != nil {
 			return nil
 		}
-		var alerts []row
+		var alerts []shared.Row
 		if err != nil {
-			message := clean(err.Error())
-			if state.Error != message {
-				fmt.Fprintln(os.Stderr, message)
+			next = state
+			next.Error = shared.Clean(err.Error())
+			for i := range next.Rows {
+				next.Rows[i].Status = "OFFLINE"
 			}
-			state.Error = message
 		} else {
-			alerts = newAlerts(rows, state.Rows)
-			state.Rows, state.Server, state.Error = rows, server, ""
+			alerts = shared.NewAlerts(next.Rows, state.Rows)
 		}
+		if next.Error != "" && next.Error != state.Error {
+			fmt.Fprintln(os.Stderr, next.Error)
+		}
+		state = next
 		state.Updated = time.Now().UnixMilli()
-		if err := writeJSON(filepath.Join(app.directory, "snapshot.json"), state); err != nil {
+		if err := shared.WriteJSON(filepath.Join(app.directory, "snapshot.json"), state); err != nil {
 			return err
 		}
 		if len(alerts) > 0 {
@@ -178,7 +150,7 @@ func (app *application) watch(ctx context.Context) error {
 	return nil
 }
 
-func (app *application) notify(alerts []row) error {
+func (app *application) notify(alerts []shared.Row) error {
 	first := alerts[0]
 	reason := "permission needed"
 	if first.Status == "QUESTION" {

@@ -1,4 +1,4 @@
-package inbox
+package opencode
 
 import (
 	"context"
@@ -11,6 +11,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"tmux-agent-inbox/internal/shared"
 )
 
 type registration struct {
@@ -44,7 +46,7 @@ func (err *apiError) Error() string {
 	return fmt.Sprintf("OpenCode API: %d %s", err.status, err.path)
 }
 
-func newHTTPClient() *http.Client {
+func NewHTTPClient() *http.Client {
 	return &http.Client{
 		Timeout: 5 * time.Second,
 		// This is a registered, authenticated service endpoint. A redirect
@@ -59,7 +61,7 @@ func discover(ctx context.Context, base string, client *http.Client) (*api, serv
 	// Read-only adapter for OpenCode V2's service.json, matching the 2.0.11
 	// client's Service.discover: optional Basic auth, then PID/version probe.
 	// Re-read each poll so restarts and password rotation are picked up.
-	if err := readJSON(filepath.Join(base, "opencode", "service.json"), &registered); err != nil {
+	if err := shared.ReadJSON(filepath.Join(base, "opencode", "service.json"), &registered); err != nil {
 		return nil, info, fmt.Errorf("OpenCode service discovery: %w", err)
 	}
 	endpoint, err := url.Parse(registered.URL)
@@ -97,7 +99,7 @@ func (service *api) get(ctx context.Context, path string, value any) error {
 	return json.NewDecoder(response.Body).Decode(value)
 }
 
-func (service *api) snapshot(ctx context.Context, bridges []bridge, previous []row) ([]row, error) {
+func (service *api) snapshot(ctx context.Context, bridges []bridge, previous []shared.Row) ([]shared.Row, error) {
 	var active envelope[map[string]json.RawMessage]
 	var locations []location
 	if err := service.get(ctx, "/api/session/active", &active); err != nil {
@@ -184,5 +186,42 @@ func (service *api) snapshot(ctx context.Context, bridges []bridge, previous []r
 			queue = append(queue, item.ParentID)
 		}
 	}
-	return makeRows(sessions, active.Data, forms, permissions, shells, bridges, previous, time.Now().UnixMilli()), nil
+	rows := makeRows(sessions, active.Data, forms, permissions, shells, bridges, previous, time.Now().UnixMilli())
+	for i := range rows {
+		lastMessage, err := service.lastMessage(ctx, rows[i].ID)
+		if err != nil {
+			return nil, err
+		}
+		rows[i].LastMessage = lastMessage
+	}
+	return rows, nil
+}
+
+func (service *api) lastMessage(ctx context.Context, id string) (int64, error) {
+	var latest int64
+	// Session.updated also changes for metadata edits. Filter before pagination
+	// so model switches, moves and idle markers cannot hide the last conversation
+	// message. Completion time includes the time spent streaming a reply.
+	for _, kind := range []string{"user", "assistant"} {
+		var result envelope[[]struct {
+			Time struct {
+				Created   int64 `json:"created"`
+				Completed int64 `json:"completed"`
+			} `json:"time"`
+		}]
+		if err := service.get(ctx, "/api/session/"+url.PathEscape(id)+"/message?limit=1&order=desc&type="+kind, &result); err != nil {
+			var status *apiError
+			if errors.As(err, &status) && status.status == http.StatusNotFound {
+				return 0, nil // The session may close between the two reads.
+			}
+			return 0, err
+		}
+		if result.Data == nil {
+			return 0, errors.New("OpenCode returned invalid message data")
+		}
+		for _, message := range result.Data {
+			latest = max(latest, message.Time.Created, message.Time.Completed)
+		}
+	}
+	return latest, nil
 }
