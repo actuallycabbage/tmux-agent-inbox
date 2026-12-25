@@ -42,7 +42,7 @@ func Configure(executable, path string) error {
 	// follows Claude rather than the short-lived shell running this command.
 	command := "exec " + shared.ShellQuote(executable) + " claude-hook"
 	for _, event := range []string{
-		"SessionStart", "SessionEnd", "UserPromptSubmit", "PreToolUse",
+		"SessionStart", "SessionEnd", "CwdChanged", "UserPromptSubmit", "PreToolUse",
 		"PermissionRequest", "PostToolUse", "PostToolUseFailure", "Stop",
 		"StopFailure", "Notification", "Elicitation", "ElicitationResult",
 	} {

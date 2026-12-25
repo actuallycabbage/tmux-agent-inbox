@@ -70,7 +70,9 @@ Opening a question or permission request doesn’t resolve it. Review indicators
 
 ### Session working directory
 
-`./bin/oc-tmux cwd [pane]` fetches the visible OpenCode session's current directory, including worktree moves. It defaults to `$TMUX_PANE` and uses the pane's normal directory when no OpenCode session is registered. API failures return an error rather than an outdated directory.
+`./bin/oc-tmux cwd [pane]` defaults to `$TMUX_PANE`. It checks the visible OpenCode session first, then the live Claude Code session's last reported directory, then the pane's normal directory. OpenCode API failures return an error.
+
+If you already installed Claude hooks, rerun `./bin/oc-tmux configure-claude` after rebuilding and restart Claude Code to pick up `CwdChanged`.
 
 For a Lazygit popup, use this binding in `~/.tmux.conf`:
 

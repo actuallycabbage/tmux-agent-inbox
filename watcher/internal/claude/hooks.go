@@ -20,6 +20,7 @@ type claudeEvent struct {
 	SessionID            string `json:"session_id"`
 	Event                string `json:"hook_event_name"`
 	Directory            string `json:"cwd"`
+	NewDirectory         string `json:"new_cwd"`
 	Source               string `json:"source"`
 	Prompt               string `json:"prompt"`
 	LastAssistantMessage string `json:"last_assistant_message"`
@@ -72,11 +73,14 @@ func Hook(directory string, input io.Reader, pane string, pid int) error {
 	if err := json.NewDecoder(input).Decode(&event); err != nil {
 		return err
 	}
+	if event.Event == "CwdChanged" {
+		event.Directory = event.NewDirectory
+	}
 	if !claudeID.MatchString(event.SessionID) || !filepath.IsAbs(event.Directory) {
 		return errors.New("invalid Claude session ID or directory")
 	}
 	switch event.Event {
-	case "SessionStart", "SessionEnd", "UserPromptSubmit", "Stop", "StopFailure":
+	case "SessionStart", "SessionEnd", "CwdChanged", "UserPromptSubmit", "Stop", "StopFailure":
 		// Subagent completion must not mark the main conversation as finished.
 		if event.AgentID != "" {
 			return nil
@@ -121,7 +125,13 @@ func Hook(directory string, input io.Reader, pane string, pid int) error {
 
 func (state *claudeSession) apply(event claudeEvent, now int64) {
 	before := state.Row
-	state.Row.Directory = event.Directory
+	// A subagent may be working in its own isolated worktree.
+	if event.AgentID == "" {
+		state.Row.Directory = event.Directory
+	}
+	if event.Event == "CwdChanged" {
+		return
+	}
 	if state.Pending == nil {
 		state.Pending = make(map[string]claudeRequest)
 	}
@@ -216,6 +226,23 @@ func (state *claudeSession) waitFor(key, status string) {
 	}
 	request.Status = status
 	state.Pending[key] = request
+}
+
+func WorkingDirectory(directory, pane string) (string, error) {
+	if !paneID.MatchString(pane) {
+		return "", errors.New("invalid Claude tmux pane")
+	}
+	var state claudeSession
+	if err := shared.ReadJSON(filepath.Join(directory, "claude", pane+".json"), &state); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", nil
+		}
+		return "", err
+	}
+	if !shared.Alive(state.PID) {
+		return "", nil
+	}
+	return state.Row.Directory, nil
 }
 
 func Rows(directory string, tmux func(...string) (string, error), panes map[string][]string) ([]shared.Row, error) {
